@@ -16,7 +16,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
 # Read-only print commands the printer accepts without a signature.
-UNSIGNED_PRINT_COMMANDS = frozenset({"pushall", "get_version", "get_access_code"})
+# A1 01.09 rejects unsigned print.get_version (84033543), so sign every print.*.
+UNSIGNED_PRINT_COMMANDS = frozenset()
 
 
 class Signer:
@@ -24,8 +25,8 @@ class Signer:
         folder = Path(folder)
         self.key = serialization.load_pem_private_key((folder / "key.pem").read_bytes(), None)
         self.chain = (folder / "chain.pem").read_text()
-        crl = folder / "crl.pem"
-        self.crl = crl.read_text() if crl.exists() else ""
+        self.crl_path = folder / "crl.pem"
+        self.crl = self.crl_path.read_text() if self.crl_path.exists() else ""
         leaf = x509.load_pem_x509_certificate(self.chain.split("-----END CERTIFICATE-----")[0].encode()
                                               + b"-----END CERTIFICATE-----\n")
         serial = format(leaf.serial_number, "x")
@@ -34,9 +35,9 @@ class Signer:
         self.cert_id = serial + leaf.issuer.rfc4514_string()
         self.not_after = leaf.not_valid_after_utc
 
-    def envelope(self, print_obj: dict) -> str:
-        print_text = json.dumps(print_obj, separators=(",", ":"), sort_keys=True)
-        signed = ('{"print":' + print_text + "}").encode()
+    def envelope(self, body_obj: dict, root: str = "print") -> str:
+        body_text = json.dumps(body_obj, separators=(",", ":"), sort_keys=True)
+        signed = ('{"' + root + '":' + body_text + "}").encode()
         sig = self.key.sign(signed, padding.PKCS1v15(), hashes.SHA256())
         header = {
             "cert_id": self.cert_id,
@@ -45,9 +46,14 @@ class Signer:
             "sign_string": base64.b64encode(sig).decode(),
             "sign_ver": "v1.0",
         }
-        return '{"header":' + json.dumps(header, separators=(",", ":"), sort_keys=True) + ',"print":' + print_text + "}"
+        return '{"header":' + json.dumps(header, separators=(",", ":"), sort_keys=True) + ',"' + root + '":' + body_text + "}"
 
     def cert_install(self, sequence_id: str) -> str:
+        # Pick up a refreshed CRL without restarting (e.g. updated from cron).
+        try:
+            self.crl = self.crl_path.read_text()
+        except OSError:
+            pass
         return json.dumps({"security": {"command": "app_cert_install", "sequence_id": sequence_id,
                                         "app_cert": self.chain, "crl": self.crl}})
 
@@ -88,6 +94,22 @@ class SequenceIds:
         return str(self._next)
 
 
+SIGNABLE_ROOTS = ("print", "upgrade")
+
+
+def signable_root(frame: dict) -> str | None:
+    """Root family of a frame the printer wants signed (A1 01.09: print.* and
+    upgrade.* — firmware-update confirmations in the upgrade family too)."""
+    if "header" in frame:
+        return None
+    for root in SIGNABLE_ROOTS:
+        body = frame.get(root)
+        if isinstance(body, dict):
+            if root == "print" and body.get("command") in UNSIGNED_PRINT_COMMANDS:
+                return None
+            return root
+    return None
+
+
 def needs_signature(frame: dict) -> bool:
-    body = frame.get("print")
-    return isinstance(body, dict) and "header" not in frame and body.get("command") not in UNSIGNED_PRINT_COMMANDS
+    return signable_root(frame) is not None

@@ -17,7 +17,7 @@ import re
 import time
 
 from .mqtt_server import MqttServer
-from .signer import ENCRYPTED_FIELDS, SequenceIds, Signer, encrypt_field, needs_signature, printer_public_key
+from .signer import ENCRYPTED_FIELDS, SequenceIds, Signer, encrypt_field, needs_signature, printer_public_key, signable_root
 from .upstream import LanLink
 
 log = logging.getLogger("router")
@@ -46,19 +46,20 @@ def _clear_fun_bit(m: "re.Match") -> bytes:
     return m.group(1) + str(n).encode()
 
 
-# Some firmware (e.g. A1 mini, fw 01.08) reports an empty `fun` and signals the
-# secured/authorization-control state through `flag3` bit 16 (0x10000) instead
-# (ha-bambulab #2135 / PR #2182). On printers that report `fun` (e.g. H2) that
-# same bit means something else, so we only touch it when `fun` isn't the
-# authoritative signal.
+# Some firmware (e.g. A1 on 01.09) reports no `fun` at all and signals the
+# secured/authorization-control state through `flag3` bit 0x10 instead
+# (ha-bambulab Print_Flag3_Values.AUTHORIZATION_CONTROL_ENABLED). A1 01.09
+# reports flag3=0x1a629f: 0x10 is set, 0x10000 is 0. On printers that report
+# `fun` (e.g. H2) that same bit means something else, so we only touch it when
+# `fun` isn't the authoritative signal.
 _FLAG3_RE = re.compile(rb'("flag3"\s*:\s*)(?:"([0-9A-Fa-f]+)"|(\d+))')
 
 
 def _clear_flag3_bit(m: "re.Match") -> bytes:
     if m.group(2) is not None:  # "flag3":"<hex>"
-        n = int(m.group(2), 16) & ~0x10000
+        n = int(m.group(2), 16) & ~0x10
         return m.group(1) + b'"' + format(n, "X").encode() + b'"'
-    n = int(m.group(3)) & ~0x10000   # "flag3":<decimal>
+    n = int(m.group(3)) & ~0x10   # "flag3":<decimal>
     return m.group(1) + str(n).encode()
 
 
@@ -85,6 +86,8 @@ class Router:
         self.cert_ok = {"lan": False}
         self._cert_lock = {"lan": asyncio.Lock()}
         self._pending: dict[str, asyncio.Future] = {}
+        # Read-only requests that arrived before the LAN link was up; replayed on connect.
+        self._queued: collections.deque[tuple[float, bytes]] = collections.deque(maxlen=32)
         self.printer_key = None  # from the printer_cert in the app_cert_install answer
         # Our sequence_id -> (command, sent at, client's sequence_id) for signed commands.
         self._sent: dict[str, tuple[str, float, object]] = {}
@@ -122,6 +125,18 @@ class Router:
 
     def upstream_connected(self, route: str) -> None:
         self.cert_ok[route] = False
+        if self._queued:
+            try:
+                asyncio.get_running_loop().create_task(self._flush_queued())
+            except RuntimeError:
+                pass
+
+    async def _flush_queued(self) -> None:
+        while self._queued and self.route():
+            at, payload = self._queued.popleft()
+            if time.monotonic() - at > 30:
+                continue
+            await self.on_request(payload, allow_queue=False)
 
     def on_lan_report(self, payload: bytes) -> None:
         if log.isEnabledFor(logging.DEBUG):
@@ -213,7 +228,8 @@ class Router:
             if now - at > 60:
                 del self._sent[seq]
         try:
-            body = json.loads(payload).get("print", {})
+            parsed = json.loads(payload)
+            body = parsed.get("print") if isinstance(parsed.get("print"), dict) else parsed.get("upgrade", {})
         except ValueError:
             return payload
         seq = str(body.get("sequence_id")) if isinstance(body, dict) else None
@@ -285,7 +301,7 @@ class Router:
             self.cert_ok[route] = ok
             log.info("%s: app_cert_install via %s: %s", self.serial, route, "SUCCESS" if ok else "no success ack")
 
-    async def on_request(self, payload: bytes) -> None:
+    async def on_request(self, payload: bytes, allow_queue: bool = True) -> None:
         if log.isEnabledFor(logging.DEBUG):
             log.debug("%s: client-> %s", self.serial, payload.decode("utf-8", "replace")[:4000])
         try:
@@ -300,16 +316,21 @@ class Router:
             return
         via = self.route()
         if via is None:
-            log.warning("%s: no upstream for %s", self.serial, _summary(frame))
+            if allow_queue and is_read_only(frame):
+                self._queued.append((time.monotonic(), payload))
+                log.info("%s: queued %s until the printer is reachable", self.serial, _summary(frame))
+            else:
+                log.warning("%s: no upstream for %s", self.serial, _summary(frame))
             return
 
         wire: str | bytes = payload
+        root = signable_root(frame)
         body = frame.get("print")
-        if needs_signature(frame):
-            dropped = [k for k in frame if k != "print"]
+        if needs_signature(frame) and root:
+            dropped = [k for k in frame if k != root]
             if dropped:
                 log.warning("%s: unsigned extra sections %s dropped from signed frame", self.serial, dropped)
-            body = frame["print"]
+            body = frame[root]
             # The printer refuses signed frames with a small sequence_id (0 and 1 get
             # "verify failed", 84033545), and clients such as Bambuddy count from 0.
             # Send our own id and hand the client's back in the answer.
@@ -327,7 +348,7 @@ class Router:
                 # Secured firmware wants this field encrypted to the printer and the
                 # cleartext gone.
                 body[field + "_enc"] = encrypt_field(self.printer_key, str(body.pop(field)))
-            wire = self.signer.envelope(body)
+            wire = self.signer.envelope(body, root)
             log.info("%s: %s via %s (signed, seq %s for %s) %s", self.serial, _summary(frame), via,
                      body["sequence_id"], client_seq, _args(body))
             self.recent.append({"at": time.time(), "command": _summary(frame), "via": via, "signed": True,

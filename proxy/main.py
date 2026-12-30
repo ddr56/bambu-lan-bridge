@@ -47,7 +47,7 @@ def remove_addresses(addrs: list[str], dev: str) -> None:
         log.info("removed %s from %s", a, dev)
 
 
-DEFAULT_PASSTHROUGH = [990, "50000-50100", 6000, 322]
+DEFAULT_PASSTHROUGH = [990, "2024-2025", "50000-50100", 6000, 322]
 
 
 def expand_ports(spec: list) -> list[int]:
@@ -128,7 +128,7 @@ async def serve(cfg_path: Path, cfg: dict, loop, data: Path, printers: list[dict
             lan.start()
         if p.get("lan_ip"):
             # Services passed straight to the printer, which answers with its own TLS:
-            # FTPS (990 plus vsftpd's 50000-50100 passive range), file browsing (6000)
+            # FTPS (990 plus passive ports: A1 uses 2024-2025, others 50000-50100), file browsing (6000)
             # and RTSPS camera (322). Not 3002: stock Studio stays on its cloud login.
             ports = expand_ports(p.get("passthrough_ports", cfg.get("passthrough_ports", DEFAULT_PASSTHROUGH)))
             started = 0
